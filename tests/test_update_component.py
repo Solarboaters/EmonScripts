@@ -25,10 +25,18 @@ class UpdateComponentTest(unittest.TestCase):
                 "openenergymonitor_dir='%s'\nuser=test\n" % tmp)
             commands = tmp / "bin"
             commands.mkdir()
+            module = tmp / "module"
+            updated = module / "updated.txt"
             php = commands / "php"
-            php.write_text('#!/bin/sh\nprintf "%s\\n" "$DATABASE_REPLY"\n')
+            php_log = tmp / "php.log"
+            php.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$#" "$@" >> "$PHP_LOG"\n'
+                'test -f "$UPDATED_FILE" || echo "called before pull" >> "$PHP_LOG"\n'
+                'printf "%s\\n" "$DATABASE_REPLY"\n')
             php.chmod(0o755)
             env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
+                       PHP_LOG=str(php_log), UPDATED_FILE=str(updated),
                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                        GIT_TERMINAL_PROMPT="0")
 
@@ -37,7 +45,6 @@ class UpdateComponentTest(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
 
             remote = tmp / "remote.git"
-            module = tmp / "module"
             git("init", "--bare", remote)
             git("clone", remote, module)
             git("-C", module, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -51,18 +58,22 @@ class UpdateComponentTest(unittest.TestCase):
             git("-C", publisher, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                 "commit", "-m", "component update")
             git("-C", publisher, "push")
-            for reply in ("[]", '["Added field to table"]', '[\n "First update",\n "Second update"\n]', ""):
+            # Exercise a message containing spaces on the first, fast-forwarding pull.
+            for reply in ('["Added field to table"]', "[]", '[\n "First update",\n "Second update"\n]', ""):
                 with self.subTest(reply=reply):
+                    php_log.write_text("")
                     result = subprocess.run(
                         ["bash", str(scripts / "update" / "update_component.sh"), str(module)],
                         env=dict(env, DATABASE_REPLY=reply), text=True, capture_output=True,
                         timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(php_log.read_text().splitlines(),
+                                     ["1", str(scripts / "common" / "emoncmsdbupdate.php")])
                     self.assertNotIn("too many arguments", result.stderr)
                     self.assertNotIn("unary operator expected", result.stderr)
                     expected = "no changes" if reply == "[]" else reply
                     self.assertIn("- database update: " + expected + "\n", result.stdout)
-                    self.assertEqual((module / "updated.txt").read_text(), "updated component\n")
+                    self.assertEqual(updated.read_text(), "updated component\n")
 
 
 if __name__ == "__main__":
