@@ -42,16 +42,36 @@ class InstallSettingsTest(unittest.TestCase):
             "mqtt_password": "custom_mqtt_password",
         }
         source = (ROOT / "install/emoncms_core.sh").read_text()
-        self.block = source.split("# Copy and install emonpi.settings.ini\n", 1)[1]
-        self.block = self.block.split("\nif [ ! -d $emoncms_datadir ]; then", 1)[0]
+        self.block = self.extract_block(source)
+
+    def extract_block(self, source):
+        # Do not run the rest of the installer if a boundary changes.
+        start = "# Copy and install emonpi.settings.ini"
+        end = "if [ ! -d $emoncms_datadir ]; then"
+        lines = source.splitlines()
+        self.assertEqual(lines.count(start), 1)
+        self.assertEqual(lines.count(end), 1)
+        block = "\n".join(lines[lines.index(start) + 1:lines.index(end)])
+        self.assertTrue(block.strip())
+        return block
+
+    def test_reject_changed_boundaries(self):
+        start = "# Copy and install emonpi.settings.ini"
+        end = "if [ ! -d $emoncms_datadir ]; then"
+        for lines in [(start, ":"), (":", end), (end, ":", start), (start, end),
+                      (start, start, ":", end), (start, ":", end, end)]:
+            with self.subTest(lines=lines), self.assertRaises(AssertionError):
+                self.extract_block("\n".join(lines))
 
     def install(self, extra_env=None, umask="022"):
-        # These are shell variables, as when load_config.sh sources config.ini.
+        install_dir = self.scripts / "install"
         assignments = "\n".join(k + "=" + shlex.quote(v) for k, v in self.values.items())
+        (install_dir / "config.ini").write_text(assignments + "\n")
         env = os.environ.copy()
         env.update(extra_env or {})
         return subprocess.run(
-            ["bash", "-c", "umask " + umask + "\n" + assignments + "\n" + self.block],
+            ["bash", "-c", "umask " + umask + "\nsource ./load_config.sh || exit 1\n" + self.block],
+            cwd=install_dir,
             env=env, text=True, capture_output=True, check=False,
         )
 
