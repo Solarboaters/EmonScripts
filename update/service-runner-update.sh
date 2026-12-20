@@ -22,7 +22,15 @@ fi
 cat /dev/null > /var/log/emoncms/emonupdate.log
 
 # Find largest log file and remove
-varlog_available=$(LC_ALL=C env -u POSIXLY_CORRECT df -Pk /var/log | awk 'NR == 2 {print $4}')
+varlog_available=
+# Only use a successful measurement with one unambiguous POSIX data row.
+if varlog_df=$(LC_ALL=C env -u POSIXLY_CORRECT df -Pk /var/log); then
+    varlog_available=$(awk '
+        NR == 2 && NF == 6 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
+        $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+%$/ && $6 ~ /^\// { free = $4 }
+        END { if (NR == 2) print free }
+    ' <<< "$varlog_df")
+fi
 if [[ "$varlog_available" =~ ^[0-9]+$ ]] && [ "$varlog_available" -lt "1024" ]; then
     largest_log_file=$(sudo find /var/log -type f -printf "%s\t%p\n" | sort -n | tail -1 | cut -f 2)
     sudo truncate -s 0 $largest_log_file

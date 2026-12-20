@@ -13,12 +13,28 @@ import unittest
 
 
 class UpdateDiskSpaceTest(unittest.TestCase):
+    def extract_block(self, script):
+        # Never execute an expanded block if either boundary moves.
+        start = "# Find largest log file and remove\n"
+        end = 'echo "Starting update'
+        self.assertEqual(script.count(start), 1)
+        self.assertEqual(script.count(end), 1)
+        block, marker, _ = script.split(start, 1)[1].partition(end)
+        self.assertTrue(marker and block.strip())
+        return block
+
+    def test_extraction_boundaries(self):
+        start = "# Find largest log file and remove\n"
+        end = 'echo "Starting update'
+        for text in (start, end, end + start, start + end, start + start + end,
+                     start + end + end):
+            with self.subTest(text=text), self.assertRaises(AssertionError):
+                self.extract_block(text)
+
     def run_check(self, df_body, available=None):
         script = (Path(__file__).resolve().parents[1]
                   / "update/service-runner-update.sh").read_text()
-        # Run the actual block. The rest of the updater changes the system.
-        block = script.split("# Find largest log file and remove\n", 1)[1]
-        block = block.split('echo "Starting update', 1)[0]
+        block = self.extract_block(script)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, body in {
@@ -43,19 +59,23 @@ class UpdateDiskSpaceTest(unittest.TestCase):
             return result, calls
 
     def check_real_df(self, command):
-        expected_env = dict(os.environ, LC_ALL="C")
-        expected_env.pop("POSIXLY_CORRECT", None)
-        expected_env.pop("BLOCK_SIZE", None)
-        expected = subprocess.check_output(
-            command + ["-Pk", "/var/log"], text=True,
-            env=expected_env).splitlines()[-1].split()[3]
-        result, calls = self.run_check("exec " + shlex.join(command) + ' "$@"\n')
-        self.assertEqual(result.stderr, "")
-        # Free space can change while the two commands run. Check the units
-        # and accept modest concurrent writes, rather than requiring equality.
-        actual = int(result.stdout.rsplit("AVAILABLE=", 1)[1].strip())
-        self.assertLess(abs(actual - int(expected)), 10240)
-        self.assertEqual(calls, "")
+        # Compare with the exact same reading, even on a nearly full host.
+        with tempfile.TemporaryDirectory() as directory:
+            reading = Path(directory) / "reading"
+            output = shlex.quote(str(reading))
+            body = ('[ "$*" = "-Pk /var/log" ] && [ "$LC_ALL" = C ] && '
+                    '[ -z "$POSIXLY_CORRECT" ] || exit 2\n'
+                    + shlex.join(command) + f' "$@" > {output} || exit 1\n'
+                    f'cat {output}\n')
+            result, calls = self.run_check(body)
+            self.assertEqual(result.stderr, "")
+            fields = reading.read_text().splitlines()[-1].split()
+        if len(fields) == 6:
+            self.assertIn(f"AVAILABLE={fields[3]}\n", result.stdout)
+            self.assertEqual("truncate -s 0 /fake/log" in calls, int(fields[3]) < 1024)
+        else:
+            self.assertIn("AVAILABLE=\n", result.stdout)
+            self.assertEqual(calls, "")
 
     def test_gnu_df_with_non_default_block_size(self):
         self.check_real_df([shutil.which("df")])
@@ -74,6 +94,21 @@ class UpdateDiskSpaceTest(unittest.TestCase):
                 result, calls = self.run_check(body, str(free))
                 self.assertEqual(result.stderr, "")
                 self.assertEqual("truncate -s 0 /fake/log" in calls, free < 1024)
+
+    def test_unreliable_measurements_do_not_trigger_cleanup(self):
+        low = "/dev/root 9000 8988 12 99% /"
+        for row, status in (("/dev/two words 9000 77 8192 1% /", 0),
+                            (low, 1), (low + "\n" + low, 0),
+                            ("/dev/root 9000 77 - 1% /", 0),
+                            ("/dev/root 9000 77 12 1%", 0),
+                            ("/dev/root bad 77 12 1% /", 0),
+                            ("/dev/root 9000 77 12 bad /", 0)):
+            with self.subTest(row=row, status=status):
+                data = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                body = "printf '%s' " + shlex.quote(data + row + "\n") + f"\nexit {status}\n"
+                result, calls = self.run_check(body, "")
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(calls, "")
 
     def test_df_failure_does_not_truncate_or_compare_an_empty_value(self):
         result, calls = self.run_check('echo "df: cannot read filesystem" >&2\nexit 1\n', "")
